@@ -23,7 +23,17 @@ import pytest
 
 yaml = pytest.importorskip("yaml")
 
-MANIFEST = pathlib.Path(__file__).resolve().parents[1] / "k8s" / "retention-audit-cronjob.yaml"
+# The cronjob manifest moved out of this source repo into the deploy repo
+# (fd-infra-deploy is now the single source for k8s manifests). Prefer the
+# in-repo copy if it ever returns, else read the deploy repo when the workspace
+# is checked out alongside it, else skip (standalone checkout / CI).
+_HERE = pathlib.Path(__file__).resolve()
+_CANDIDATES = [
+    _HERE.parents[1] / "k8s" / "retention-audit-cronjob.yaml",
+    _HERE.parents[2] / "fd-infra-deploy" / "all-services" / "xinru" / "scraw-crawl"
+    / "retention-audit-cronjob.yaml",
+]
+MANIFEST = next((p for p in _CANDIDATES if p.exists()), _CANDIDATES[0])
 
 #: (audit 退出码, evict 退出码) -> wrapper 应该给出的退出码
 CASES = [
@@ -39,6 +49,8 @@ CASES = [
 
 
 def _wrapper_script() -> str:
+    if not MANIFEST.exists():
+        pytest.skip(f"retention cronjob manifest not found (looked in {MANIFEST})")
     doc = yaml.safe_load(MANIFEST.read_text(encoding="utf-8"))
     return doc["spec"]["jobTemplate"]["spec"]["template"]["spec"]["containers"][0]["args"][0]
 
