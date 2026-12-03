@@ -176,7 +176,7 @@ COPY vendor/fd-datacommons /build/vendor/fd-datacommons
 #   · prewarm/gapfill 失败可判原因。
 # 直接动机：11-26 的 run 2545 **恰好跑满 180.0min = deadline 才 success**（压线），
 # 本抬不改变执行体耗时（那笔 7.4s→0.43s 的取数改造已在 4377a8f 之前），只增可判性。
-ARG FD_ODM_REF="3e219aa59313638b45bf720cf3e38d9f5a33ba56"
+ARG FD_ODM_REF="26b0c7ecd1d5b520920b2971a1b3528476efed93"
 ARG FD_ODM_GIT_URL="https://github.com/FindDataTechnology/fd-open-data-mcp.git"
 ARG FD_ODP_INSTALL=""
 ARG FD_CNREPORT_INSTALL="fd-cn-report>=0.3.3"
