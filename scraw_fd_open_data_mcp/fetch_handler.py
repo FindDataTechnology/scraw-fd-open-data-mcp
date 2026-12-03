@@ -261,6 +261,7 @@ class FetchHandler:
 
         last_err = None
         for rs in chain:
+            spider.upstream_attempts = getattr(spider, "upstream_attempts", 0) + 1
             source, command, column = rs["source"], rs["command"], rs.get("column_name") or m["column"]
             function_id = rs.get("function_id") or m.get("function_id")
             adapter = adapter_for(source, command)

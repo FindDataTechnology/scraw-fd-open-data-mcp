@@ -37,6 +37,11 @@ class ConceptCrawlSpider(scrapy.Spider):
         from scraw_fd_open_data_mcp import cell_budget as _budget
 
         _budget.reset()
+        # Run counters (concept-crawl-executor): how many requests this run
+        # emitted vs how many real upstream attempts the failover chains made —
+        # a gap between them is failover, not duplication.
+        self.requests_emitted = 0
+        self.upstream_attempts = 0
 
     @property
     def db_url(self) -> str:
@@ -123,6 +128,9 @@ class ConceptCrawlSpider(scrapy.Spider):
                 self.logger.info("cell budget: nothing abandoned (budget %d)",
                                  _cells["budget"])
         job = os.environ.get("SCRAW_JOB_REF")
+        self.logger.info(
+            "run requests_emitted=%d upstream_attempts=%d (gap = failover capacity used)",
+            getattr(self, "requests_emitted", 0), getattr(self, "upstream_attempts", 0))
         if _cells and job:
             # Ledger side of the same fact (surface-abandoned-cells-on-run-row):
             # without it a fully abandoned run (attempted=0, new=0, Job succeeded)
@@ -229,6 +237,7 @@ class ConceptCrawlSpider(scrapy.Spider):
                         "ranked_sources": _rotate_chain(chain, snap_i),
                     }
                     url = _fetch_url(snap_rs["source"], snap_rs["function_command"], meta)
+                    self.requests_emitted += 1
                     yield scrapy.Request(url, callback=self.parse, meta=meta, dont_filter=False)
                 continue
             for i, rs in enumerate(pc["ranked_sources"]):
@@ -249,6 +258,7 @@ class ConceptCrawlSpider(scrapy.Spider):
                             # the handler/pipeline clamp to the plan's range
                             meta["start"], meta["end"] = date_range["start"], date_range["end"]
                         url = _fetch_url(rs["source"], rs["function_command"], meta)
+                        self.requests_emitted += 1
                         yield scrapy.Request(url, callback=self.parse, meta=meta, dont_filter=False)
 
     def parse(self, response):
