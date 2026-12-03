@@ -261,6 +261,7 @@ class FetchHandler:
 
         last_err = None
         for rs in chain:
+            spider.upstream_attempts = getattr(spider, "upstream_attempts", 0) + 1
             source, command, column = rs["source"], rs["command"], rs.get("column_name") or m["column"]
             function_id = rs.get("function_id") or m.get("function_id")
             adapter = adapter_for(source, command)
@@ -291,11 +292,13 @@ class FetchHandler:
                 frame = _extract_snapshot(adapter, result, column, date)
                 if frame:
                     cell_budget.note_success(pair)
-                    return TextResponse(
+                    resp = TextResponse(
                         request.url, status=200,
                         body=json.dumps(frame, ensure_ascii=False, default=str).encode(),
                         request=request,
                     )
+                    resp.headers[b"x-fd-source"] = source.encode()
+                    return resp
                 if frame is None:
                     # adapter cannot serve snapshots - try next source
                     last_err = f"{source}/{command} has no snapshot extraction"
@@ -305,11 +308,13 @@ class FetchHandler:
                 series = _extract_series(adapter, result, column, start, end)
                 if series:
                     cell_budget.note_success(pair)
-                    return TextResponse(
+                    resp = TextResponse(
                         request.url, status=200,
                         body=json.dumps(series, ensure_ascii=False, default=str).encode(),
                         request=request,
                     )
+                    resp.headers[b"x-fd-source"] = source.encode()
+                    return resp
                 if series is None:
                     # adapter cannot serve series (no extract_series) - try next source
                     last_err = f"{source}/{command} has no extract_series"
@@ -320,7 +325,9 @@ class FetchHandler:
                 # no data for this date from this source - try the next source
                 continue
             cell_budget.note_success(pair)
-            return TextResponse(request.url, status=200, body=str(value).encode(), request=request)
+            resp = TextResponse(request.url, status=200, body=str(value).encode(), request=request)
+            resp.headers[b"x-fd-source"] = source.encode()
+            return resp
 
         # all sources either had no value or failed. This cell counts against
         # the pair's per-run budget: after `SCRAW_CELL_FAILURE_BUDGET`
