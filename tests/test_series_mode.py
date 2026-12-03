@@ -92,17 +92,25 @@ def test_ranked_sources_chain_reaches_request_meta(tmp_path):
                return_value=[(5369, "110011")]):
         reqs = list(sp.start_requests())
     assert len(reqs) == 2  # 1 entity x 1 date x 2 ranked sources
+    # each request's chain leads with ITS OWN source, so its command is the one
+    # evaluated first (rotation); the other candidate remains as failover.
+    assert [c["command"] for c in reqs[0].meta["ranked_sources"]] == [
+        "stock_zh_a_hist", "stock_zh_a_hist_tx"]
+    assert [c["command"] for c in reqs[1].meta["ranked_sources"]] == [
+        "stock_zh_a_hist_tx", "stock_zh_a_hist"]
     for r in reqs:
         chain = r.meta["ranked_sources"]
-        assert [c["command"] for c in chain] == ["stock_zh_a_hist", "stock_zh_a_hist_tx"]
+        assert chain[0]["command"] == r.meta["command"]  # leading candidate owns the request
         assert all("function_command" not in c for c in chain)
-        assert chain[0]["column_name"] == "开盘"
+    assert reqs[0].meta["ranked_sources"][0]["column_name"] == "开盘"
+    assert reqs[1].meta["ranked_sources"][0]["column_name"] == "open"
 
 
 # ─── spider: parse shapes ────────────────────────────────────────────────────
 class _FakeResponse:
-    def __init__(self, meta, body, status=200):
+    def __init__(self, meta, body, status=200, headers=None):
         self.meta, self.text, self.status = meta, body, status
+        self.headers = headers or {}
 
 
 def test_parse_series_item(tmp_path):
@@ -128,6 +136,31 @@ def test_parse_per_date_item(tmp_path):
                       "date": "2024-01-02", "value": "1.5", "unit": "CNY",
                       "source_used": "akshare",
                       "granularity": "day"}]  # default tag when meta carries none
+
+
+def test_parse_records_fallback_answering_source(tmp_path):
+    """The handler's failover may answer from a source other than the one the
+    request was built for (header x-fd-source). Provenance MUST follow the
+    answering source, not the intended one. Old code wrote meta["source"] -> red."""
+    sp = _make_spider(tmp_path)
+    meta = {"concept_id": 378, "entity_type": "fund", "entity_id": 5369,
+            "unit": "CNY", "source": "akshare", "command": "fund_open_fund_info_em",
+            "date": "2024-01-02"}
+    resp = _FakeResponse(meta, "1.5", headers={b"x-fd-source": b"sina"})
+    items = list(sp.parse(resp))
+    assert items[0]["source_used"] == "sina"
+    assert items[0]["source_used"] != "akshare"
+
+
+def test_parse_series_records_fallback_answering_source(tmp_path):
+    sp = _make_spider(tmp_path)
+    meta = {"concept_id": 378, "entity_type": "fund", "entity_id": 5369,
+            "unit": "CNY", "source": "akshare", "date": None,
+            "start": "2024-01-01", "end": "2024-12-31"}
+    body = json.dumps({"2024-01-02": 1.5})
+    resp = _FakeResponse(meta, body, headers={b"x-fd-source": b"sina"})
+    items = list(sp.parse(resp))
+    assert items[0]["source_used"] == "sina"
 
 
 # ─── pipeline: explode + clamp + upsert ──────────────────────────────────────

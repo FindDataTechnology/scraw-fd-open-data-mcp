@@ -215,6 +215,7 @@ class ConceptCrawlSpider(scrapy.Spider):
                 for rs in pc["ranked_sources"]
             ]
             if snap_rs is not None:
+                snap_i = pc["ranked_sources"].index(snap_rs)
                 for date in dates:
                     meta = {
                         "source": snap_rs["source"], "command": snap_rs["function_command"],
@@ -225,12 +226,12 @@ class ConceptCrawlSpider(scrapy.Spider):
                         "entity_id": None, "unit": pc.get("unit") or "",
                         "granularity": gran,
                         "snapshot": True,
-                        "ranked_sources": chain,
+                        "ranked_sources": _rotate_chain(chain, snap_i),
                     }
                     url = _fetch_url(snap_rs["source"], snap_rs["function_command"], meta)
                     yield scrapy.Request(url, callback=self.parse, meta=meta, dont_filter=False)
                 continue
-            for rs in pc["ranked_sources"]:
+            for i, rs in enumerate(pc["ranked_sources"]):
                 ents = _entities(self.db_url, rs["source"], scope)
                 self.logger.info("    source=%s -> %d entities", rs["source"], len(ents))
                 for entity_id, identifier in ents:
@@ -242,7 +243,7 @@ class ConceptCrawlSpider(scrapy.Spider):
                             "concept_id": pc["concept_id"], "entity_type": pc["entity_type"],
                             "entity_id": entity_id, "unit": pc.get("unit") or "",
                             "granularity": gran,
-                            "ranked_sources": chain,
+                            "ranked_sources": _rotate_chain(chain, i),
                         }
                         if mode == "series":
                             # the handler/pipeline clamp to the plan's range
@@ -256,12 +257,14 @@ class ConceptCrawlSpider(scrapy.Spider):
         value = response.text
         if value == "":
             return
+        answering = self._answering_source(response)
         if response.meta.get("snapshot"):
             # D6: body is the full cross-section as {identifier: value} — expand
             # to one item per entity IN THE PLAN'S SCOPE (local filtering; the
             # adapter already extracted the column for every entity in the frame).
             frame = json.loads(value)
-            m = response.meta
+            m = dict(response.meta)
+            m["source"] = answering  # row provenance = the source that answered
             scope = self.plan["entity_scope"]
             ents = _entities(self.db_url, m["source"], scope)
             n_kept = 0
@@ -282,7 +285,7 @@ class ConceptCrawlSpider(scrapy.Spider):
                 "entity_type": response.meta["entity_type"],
                 "entity_id": response.meta["entity_id"],
                 "unit": response.meta["unit"],
-                "source_used": response.meta["source"],
+                "source_used": answering,
                 "granularity": response.meta.get("granularity", "day"),
                 "series": json.loads(value),
                 "start": response.meta.get("start"),
@@ -296,9 +299,26 @@ class ConceptCrawlSpider(scrapy.Spider):
             "date": response.meta["date"],
             "value": value,
             "unit": response.meta["unit"],
-            "source_used": response.meta["source"],
+            "source_used": answering,
             "granularity": response.meta.get("granularity", "day"),
         }
+
+    def _answering_source(self, response) -> str:
+        """Source that actually answered (handler sets x-fd-source on success);
+        fall back to the request's intended source and say so."""
+        hdr = getattr(response, "headers", {}).get(b"x-fd-source")
+        if hdr:
+            return hdr.decode() if isinstance(hdr, bytes) else str(hdr)
+        self.logger.warning(
+            "response for concept=%s carries no x-fd-source; recording intended source %s",
+            response.meta.get("concept_id"), response.meta.get("source"))
+        return response.meta["source"]
+
+
+def _rotate_chain(chain: list[dict], i: int) -> list[dict]:
+    """Put candidate ``i`` first so a per-source request evaluates its own
+    command before failing over; the rest keep their ranked order."""
+    return chain[i:] + chain[:i]
 
 
 def _fetch_url(source, command, params):
