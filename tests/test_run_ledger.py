@@ -9,7 +9,7 @@ from __future__ import annotations
 import pytest
 from sqlalchemy import create_engine, text
 
-from scraw_fd_open_data_mcp.run_ledger import record_abandoned
+from scraw_fd_open_data_mcp.run_ledger import record_abandoned, record_outcome
 
 
 @pytest.fixture()
@@ -18,7 +18,8 @@ def engine():
     with eng.begin() as conn:
         conn.execute(text(
             "CREATE TABLE policy_runs (id INTEGER PRIMARY KEY, job_ref TEXT, "
-            "rows_attempted INTEGER, rows_new INTEGER, rows_abandoned INTEGER)"
+            "rows_attempted INTEGER, rows_new INTEGER, rows_abandoned INTEGER, "
+            "detail TEXT)"
         ))
         conn.execute(text(
             "INSERT INTO policy_runs (job_ref, rows_attempted, rows_new, rows_abandoned)"
@@ -92,3 +93,44 @@ def test_missing_column_degrades_to_false_without_raising():
 def test_unknown_job_ref_is_a_noop_not_an_error(engine):
     assert record_abandoned(None, "no/such-job", 45, engine=engine) is True  # UPDATE ran
     assert _value(engine) is None  # but touched no row
+
+
+def test_unknown_job_ref_is_warned_not_silent(engine, caplog):
+    """An UPDATE that matched zero rows must say so; silently 'succeeding' is
+    how a run row gets lost."""
+    import logging
+    with caplog.at_level(logging.WARNING):
+        record_abandoned(None, "no/such-job", 45, engine=engine)
+    assert "no/such-job" in caplog.text
+    assert "no policy_runs row" in caplog.text
+
+
+def test_all_failed_run_is_recorded_apart_from_no_data(engine):
+    """全 503 must not read like a clean zero: the counts land on the row."""
+    assert record_outcome(None, "cheap9/crawl-policy-1-x",
+                          failed=4, empty=0, engine=engine) is True
+    assert _value(engine, "detail") == "cells_failed=4 cells_empty=0"
+
+
+def test_all_empty_run_records_empty_not_failed(engine):
+    assert record_outcome(None, "cheap9/crawl-policy-1-x",
+                          failed=0, empty=7, engine=engine) is True
+    assert _value(engine, "detail") == "cells_failed=0 cells_empty=7"
+
+
+def test_a_mixed_run_records_both(engine):
+    record_outcome(None, "cheap9/crawl-policy-1-x", failed=2, empty=5, engine=engine)
+    assert _value(engine, "detail") == "cells_failed=2 cells_empty=5"
+
+
+def test_outcome_with_nothing_to_report_is_a_noop(engine):
+    assert record_outcome(None, "cheap9/crawl-policy-1-x",
+                          failed=0, empty=0, engine=engine) is False
+    assert _value(engine, "detail") is None
+
+
+def test_outcome_unknown_job_warns(engine, caplog):
+    import logging
+    with caplog.at_level(logging.WARNING):
+        record_outcome(None, "no/such-job", failed=3, empty=0, engine=engine)
+    assert "no/such-job" in caplog.text

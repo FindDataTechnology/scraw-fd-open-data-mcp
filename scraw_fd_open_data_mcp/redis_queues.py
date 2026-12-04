@@ -6,8 +6,9 @@ country/datacommons pod drained thousands of stale akshare requests left by
 killed jobs (found live 2026-09-07: wave-25's datacommons pod starved behind
 zombie stock-ETF requests). Scheduling the project's ``JobSpiderQueue``
 appends the Job's ``SCRAW_JOB_REF`` to the key, so each run drains only the
-requests it pushed itself. Dupefilter stays shared (cleared at startup, see
-spider._clear_stale_dupefilter).
+requests it pushed itself. The dupefilter is likewise namespaced per job
+(``SCHEDULER_DUPEFILTER_KEY`` in settings.py): a resume keeps its fingerprints,
+a fresh job starts clean without clearing anyone else's set.
 """
 from __future__ import annotations
 

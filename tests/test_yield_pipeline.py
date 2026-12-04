@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
+
 from scraw_fd_open_data_mcp.pipelines import ObservationUpsertPipeline
 
 
@@ -89,3 +91,45 @@ def test_no_job_ref_still_counts_locally(monkeypatch):
         pipe.close_spider(_FakeSpider())
     assert called == []  # no ref -> report skipped, crawl unaffected
     assert pipe._attempted == 5 and pipe._new == 1
+
+
+def test_failed_write_keeps_the_batch_and_fails_the_run(monkeypatch):
+    """A DB write error must not silently drop the batch, and must fail the Job.
+
+    Old _flush swapped the buffer out BEFORE writing, so an exception left the
+    rows nowhere. Now the buffer is only trimmed after a successful write.
+    """
+    from scraw_fd_open_data_mcp import run_ledger
+
+    run_ledger.reset_outcome()
+    monkeypatch.delenv("SCRAW_JOB_REF", raising=False)
+    pipe = ObservationUpsertPipeline()
+    pipe._buffer.extend(_items(5))
+
+    def boom(rows):
+        raise RuntimeError("DB link down")
+
+    with patch("scraw_fd_open_data_mcp.db.write_observations", side_effect=boom):
+        with pytest.raises(RuntimeError):
+            pipe._flush()
+
+    assert len(pipe._buffer) == 5, "the unwritten batch must stay buffered"
+    assert run_ledger.failed() is True
+    run_ledger.reset_outcome()
+
+
+def test_successful_write_trims_only_what_it_wrote(monkeypatch):
+    monkeypatch.delenv("SCRAW_JOB_REF", raising=False)
+    pipe = ObservationUpsertPipeline()
+    pipe._buffer.extend(_items(3))
+    seen = {}
+
+    def write(rows):
+        seen["n"] = len(rows)
+        return (len(rows), len(rows))
+
+    with patch("scraw_fd_open_data_mcp.db.write_observations", side_effect=write):
+        pipe._flush()
+    assert seen["n"] == 3
+    assert pipe._buffer == []
+    assert (pipe._attempted, pipe._new) == (3, 3)

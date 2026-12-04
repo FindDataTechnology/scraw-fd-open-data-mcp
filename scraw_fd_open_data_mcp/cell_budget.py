@@ -66,12 +66,26 @@ class _State:
         self.abandoned_cells: dict[tuple, int] = {}
         self.endpoints_seen: dict[tuple, set] = {}
         self.cells_seen: dict[tuple, int] = {}
+        # Outcome counters. ``empty`` = a candidate answered but had no value
+        # (204, legitimate "no data" for e.g. pre-listing dates); ``failed`` =
+        # every candidate raised / was unavailable (503). Retries are deduped
+        # per (pair, cell) so one flaky cell cannot consume the budget twice.
+        self.cells_failed: int = 0
+        self.cells_empty: int = 0
+        self.failed_cells: dict[tuple, set] = {}
+        self.empty_cells: dict[tuple, set] = {}
+        self.seen_cells: dict[tuple, set] = {}
 
     def reset(self) -> None:
         self.fail_streak.clear()
         self.abandoned_cells.clear()
         self.endpoints_seen.clear()
         self.cells_seen.clear()
+        self.cells_failed = 0
+        self.cells_empty = 0
+        self.failed_cells.clear()
+        self.empty_cells.clear()
+        self.seen_cells.clear()
 
 
 _STATE = _State()
@@ -103,32 +117,64 @@ def is_abandoned(pair) -> bool:
         return _STATE.fail_streak.get(key, 0) >= limit
 
 
-def note_attempt(pair, sources) -> None:
-    """Record which endpoints this cell actually tried (for the run summary)."""
+def note_attempt(pair, sources, cell=None) -> None:
+    """Record which endpoints this cell actually tried (for the run summary).
+
+    ``cell`` is the cell's identity (its date, or a series sentinel). When it
+    is given, a Scrapy retry of the SAME cell does not inflate
+    ``cells_attempted``; endpoints are still accumulated.
+    """
     key = _key(pair)
     if key is None:
         return
     with _LOCK:
-        _STATE.cells_seen[key] = _STATE.cells_seen.get(key, 0) + 1
-        seen = _STATE.endpoints_seen.setdefault(key, set())
+        if cell is None:
+            _STATE.cells_seen[key] = _STATE.cells_seen.get(key, 0) + 1
+        else:
+            seen = _STATE.seen_cells.setdefault(key, set())
+            if cell not in seen:
+                seen.add(cell)
+                _STATE.cells_seen[key] = _STATE.cells_seen.get(key, 0) + 1
+        endpoints = _STATE.endpoints_seen.setdefault(key, set())
         for source in sources or ():
             if source:
-                seen.add(str(source))
+                endpoints.add(str(source))
 
 
-def note_success(pair) -> None:
-    """A cell of this pair produced a value: clear its failure streak."""
+def note_success(pair, cell=None) -> None:
+    """A cell of this pair produced a value: clear its failure streak.
+
+    If a retry succeeded after an earlier attempt was counted as failed, the
+    failure/dedup record is undone so the cell is not reported both ways.
+    """
     key = _key(pair)
     if key is None:
         return
     with _LOCK:
         _STATE.fail_streak.pop(key, None)
+        if cell is not None:
+            if cell in _STATE.failed_cells.get(key, ()):
+                _STATE.failed_cells[key].discard(cell)
+                _STATE.cells_failed = max(0, _STATE.cells_failed - 1)
+            if cell in _STATE.empty_cells.get(key, ()):
+                _STATE.empty_cells[key].discard(cell)
+                _STATE.cells_empty = max(0, _STATE.cells_empty - 1)
 
 
-def note_exhausted(pair) -> bool:
-    """A cell of this pair failed with no value from any candidate.
+def note_exhausted(pair, cell=None, *, failed: bool = True) -> bool:
+    """A cell of this pair produced no value from any candidate.
 
-    Returns True when this failure reached the budget — i.e. the NEXT cell of
+    ``failed`` separates the two outcomes that used to share this call:
+    ``True``  — every candidate raised / was unavailable (a real failure),
+    ``False`` — a candidate answered but had no value (empty: the legitimate
+    "no data" of a pre-listing date). Only a real failure advances the
+    consecutive-failure streak; empty cells are counted separately and must
+    never abandon the pair's remaining dates.
+
+    ``cell`` (date / series sentinel) dedupes Scrapy retries of the same cell:
+    the first outcome is counted once, later retries of that cell are no-ops.
+
+    Returns True when this FAILURE reached the budget — i.e. the NEXT cell of
     the pair will be skipped. The cell that crosses the line is still counted
     as attempted (its fetch_log rows are real), which is why the boundary is
     ``>=`` here and the skip check is also ``>=``.
@@ -138,9 +184,23 @@ def note_exhausted(pair) -> bool:
         return False
     limit = budget()
     with _LOCK:
-        streak = _STATE.fail_streak.get(key, 0) + 1
-        _STATE.fail_streak[key] = streak
-        return limit > 0 and streak >= limit
+        if cell is not None:
+            if failed and cell in _STATE.failed_cells.get(key, ()):
+                streak = _STATE.fail_streak.get(key, 0)
+                return limit > 0 and streak >= limit
+            if not failed and cell in _STATE.empty_cells.get(key, ()):
+                return False
+        if failed:
+            if cell is not None:
+                _STATE.failed_cells.setdefault(key, set()).add(cell)
+            _STATE.cells_failed += 1
+            streak = _STATE.fail_streak.get(key, 0) + 1
+            _STATE.fail_streak[key] = streak
+            return limit > 0 and streak >= limit
+        if cell is not None:
+            _STATE.empty_cells.setdefault(key, set()).add(cell)
+        _STATE.cells_empty += 1
+        return False
 
 
 def note_skipped(pair) -> int:
@@ -174,6 +234,9 @@ def summary() -> dict:
             "budget": budget(),
             "cells_abandoned": sum(_STATE.abandoned_cells.values()),
             "pairs_abandoned": len(_STATE.abandoned_cells),
+            "cells_failed": _STATE.cells_failed,
+            "cells_empty": _STATE.cells_empty,
+            "cells_attempted_total": sum(_STATE.cells_seen.values()),
             # Largest number of cells any single pair planned this run. The
             # budget counts *consecutive* failures of one pair, so a run whose
             # max is below the budget could not have abandoned anything however
@@ -189,3 +252,17 @@ def reset() -> None:
     """Clear all counters (tests; also the natural per-run boundary)."""
     with _LOCK:
         _STATE.reset()
+
+
+def run_produced_nothing_failed() -> bool:
+    """True when this run attempted cells and EVERY one of them failed.
+
+    Distinguishes "the upstreams are down" from "these cells have no data":
+    an all-empty run is empty, not failed; a run with one success (or with no
+    attempt at all) is not failed either.
+    """
+    summary_now = summary()
+    attempted = summary_now.get("cells_attempted_total", 0)
+    failed = summary_now["cells_failed"]
+    empty = summary_now["cells_empty"]
+    return failed > 0 and empty == 0 and attempted - failed <= 0

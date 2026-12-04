@@ -37,6 +37,9 @@ class ConceptCrawlSpider(scrapy.Spider):
         from scraw_fd_open_data_mcp import cell_budget as _budget
 
         _budget.reset()
+        from scraw_fd_open_data_mcp.run_ledger import reset_outcome
+
+        reset_outcome()
         # Run counters (concept-crawl-executor): how many requests this run
         # emitted vs how many real upstream attempts the failover chains made —
         # a gap between them is failover, not duplication.
@@ -75,12 +78,13 @@ class ConceptCrawlSpider(scrapy.Spider):
             session.close()
 
     def closed(self, reason):
-        """Drop this run's scheduler queue on a normal close.
+        """Drop this run's scheduler queue only when it actually finished.
 
-        With per-job queue keys (fix-shared-redis-queue) a killed Job's
-        leftovers would otherwise sit in redis forever; runs are never
-        resumed per-request (the expander relaunches the chunk fresh), so
-        the key has no second life. Best-effort: never break the close.
+        A queue left by a dead Job used to be deleted unconditionally, which
+        also deleted the UNRUN requests of an interrupted run (SIGTERM /
+        deadline / eviction) and made a same-job resume impossible. Keep the
+        queue on any non-normal close; ``finished`` is the one reason that
+        means "every emitted request was handled".
         """
         # Say what the per-run stop-loss gave up on BEFORE the early return
         # below: a run that abandoned 40 entities must not read like a clean
@@ -141,13 +145,31 @@ class ConceptCrawlSpider(scrapy.Spider):
             # the common case being the unreadable one (record-zero-abandoned).
             # Guarded by run_ledger: a missing column (DB older than migration
             # 0025) or an unreachable ledger only warns.
-            from scraw_fd_open_data_mcp.run_ledger import record_abandoned
+            from scraw_fd_open_data_mcp.run_ledger import record_abandoned, record_outcome
 
             record_abandoned(
                 self.settings.get("FD_OPEN_DATA_MCP_DATABASE_URL"), job,
                 _cells["cells_abandoned"],
             )
+            record_outcome(
+                self.settings.get("FD_OPEN_DATA_MCP_DATABASE_URL"), job,
+                failed=_cells["cells_failed"], empty=_cells["cells_empty"],
+            )
+            # All attempted cells failed (no empty, no success) = upstream
+            # outage, not "no data". Exit non-zero so the Job — and therefore
+            # the ledger row — is failed instead of a clean-looking zero.
+            if _budget.run_produced_nothing_failed():
+                from scraw_fd_open_data_mcp.run_ledger import mark_failed
+
+                mark_failed()
+                self.logger.error(
+                    "every attempted cell failed (%d) and none was empty — "
+                    "marking the run failed", _cells["cells_failed"])
         if not job:
+            return
+        if reason != "finished":
+            self.logger.info(
+                "queue kept for resume: close reason %r is not 'finished'", reason)
             return
         try:
             import redis as _redis
@@ -156,35 +178,8 @@ class ConceptCrawlSpider(scrapy.Spider):
         except Exception:  # noqa: BLE001 - cleanup is best-effort
             self.logger.warning("queue cleanup failed (non-fatal)", exc_info=True)
 
-    def _clear_stale_dupefilter(self) -> None:
-        """Clear this spider's dupefilter set on startup.
-
-        ``SCHEDULER_PERSIST=True`` (template-mandated for pause/resume) leaves
-        fingerprints in Redis after a Job ends. A subsequent cron-fired Job is a
-        FRESH crawl (not a resume), but scrapy-redis reuses the persisted set,
-        so every request is judged a duplicate and filtered - the crawl yields
-        zero items. Clearing on startup restores each Job to a clean state.
-
-        Pause/resume is unaffected: a resumed spider does not re-run
-        ``start_requests`` (scrapy-redis requeues the persisted requests list),
-        so this never fires mid-resume.
-        """
-        try:
-            import redis as _redis
-            url = self.settings.get("REDIS_URL")
-            if not url:
-                return
-            r = _redis.from_url(url)
-            key = f"{self.name}:dupefilter"
-            n = r.delete(key)
-            if n:
-                self.logger.info("cleared %d stale dupefilter fingerprints (%s)", n, key)
-        except Exception as e:  # noqa: BLE001 - never break the crawl
-            self.logger.warning("dupefilter clear failed (non-fatal): %s", e)
-
     def start_requests(self):
         self._register_egress()
-        self._clear_stale_dupefilter()
         scope = self.plan["entity_scope"]
         date_range = self.plan["date_range"]
         mode = self.plan.get("mode", "per_date")

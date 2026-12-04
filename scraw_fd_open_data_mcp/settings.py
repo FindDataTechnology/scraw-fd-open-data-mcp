@@ -24,6 +24,17 @@ SCHEDULER = "scrapy_redis.scheduler.Scheduler"
 SCHEDULER_QUEUE_CLASS = "scraw_fd_open_data_mcp.redis_queues.JobSpiderQueue"
 SCHEDULER_PERSIST = True  # Keep tasks when stopped
 DUPEFILTER_CLASS = "scrapy_redis.dupefilter.RFPDupeFilter"
+# Per-job dupefilter namespace (fix-scraw-queue-cleanup-on-abort). The old
+# shared key was cleared at every startup, which also erased the fingerprints a
+# same-job resume needs — so a resumed run re-emitted every cell. Keying the
+# set on SCRAW_JOB_REF makes a fresh Job clean automatically and leaves a
+# resumed Job's fingerprints intact. No job (local run) -> a per-process key,
+# so a stale set from an earlier local run can never filter this one.
+_JOB = os.environ.get("SCRAW_JOB_REF")
+SCHEDULER_DUPEFILTER_KEY = (
+    f"concept_crawl:dupefilter:{_JOB}" if _JOB
+    else f"concept_crawl:dupefilter:{os.getpid()}"
+)
 # Canonical redis = fd-redis on canonical PG 主机 :30380, password-protected (real
 # password in canonical PG 主机:/etc/fd-open-data/db-credentials.env). From the Mac
 # use the SSH tunnel (localhost:30380). Always set REDIS_URL in the env for runs.

@@ -206,3 +206,63 @@ def test_spider_says_when_the_budget_could_not_fire():
     assert '"cells_abandoned"]' not in src[gate:write], (
         "record_abandoned must be called unconditionally (zero included)"
     )
+
+
+# --- empty vs failure, retry dedupe ----------------------------------------
+def test_empty_cells_never_advance_the_failure_streak(monkeypatch):
+    """A pre-listing empty date is no-data, not a failure."""
+    monkeypatch.setenv(cell_budget.BUDGET_ENV, "12")
+    for day in range(12):
+        assert cell_budget.note_exhausted(PAIR, f"2020-01-{day + 1:02d}",
+                                          failed=False) is False
+    assert cell_budget.is_abandoned(PAIR) is False
+    summary = cell_budget.summary()
+    assert summary["cells_empty"] == 12
+    assert summary["cells_failed"] == 0
+
+
+def test_empty_segment_then_real_dates_still_work(monkeypatch):
+    monkeypatch.setenv(cell_budget.BUDGET_ENV, "12")
+    for day in range(12):
+        cell_budget.note_exhausted(PAIR, f"2020-01-{day + 1:02d}", failed=False)
+    # the first listed date: a success must be possible (nothing abandoned)
+    cell_budget.note_attempt(PAIR, ["a"], "2024-01-02")
+    cell_budget.note_success(PAIR, "2024-01-02")
+    assert cell_budget.is_abandoned(PAIR) is False
+
+
+def test_retry_same_cell_counts_one_failure(monkeypatch):
+    monkeypatch.setenv(cell_budget.BUDGET_ENV, "2")
+    for _ in range(3):  # one cell, two retries
+        cell_budget.note_exhausted(PAIR, "2021-03-01", failed=True)
+    assert cell_budget.summary()["cells_failed"] == 1
+    assert cell_budget.is_abandoned(PAIR) is False
+
+
+def test_retry_success_undoes_a_counted_failure(monkeypatch):
+    monkeypatch.setenv(cell_budget.BUDGET_ENV, "2")
+    cell_budget.note_exhausted(PAIR, "2021-03-01", failed=True)
+    cell_budget.note_success(PAIR, "2021-03-01")
+    assert cell_budget.summary()["cells_failed"] == 0
+    assert cell_budget.is_abandoned(PAIR) is False
+
+
+def test_run_produced_nothing_failed_true_only_for_all_failure(monkeypatch):
+    monkeypatch.setenv(cell_budget.BUDGET_ENV, "12")
+    cell_budget.note_attempt(PAIR, ["a"], "2021-04-01")
+    cell_budget.note_exhausted(PAIR, "2021-04-01", failed=True)
+    assert cell_budget.run_produced_nothing_failed() is True
+
+
+def test_run_produced_nothing_failed_false_for_empty(monkeypatch):
+    cell_budget.note_attempt(PAIR, ["a"], "2021-04-01")
+    cell_budget.note_exhausted(PAIR, "2021-04-01", failed=False)
+    assert cell_budget.run_produced_nothing_failed() is False
+
+
+def test_run_produced_nothing_failed_false_with_one_success(monkeypatch):
+    cell_budget.note_attempt(PAIR, ["a"], "2021-04-01")
+    cell_budget.note_exhausted(PAIR, "2021-04-01", failed=True)
+    cell_budget.note_attempt(PAIR, ["a"], "2021-04-02")
+    cell_budget.note_success(PAIR, "2021-04-02")
+    assert cell_budget.run_produced_nothing_failed() is False

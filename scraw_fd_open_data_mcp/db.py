@@ -66,22 +66,32 @@ def write_observations(rows: Iterable[dict]) -> tuple[int, int]:
     from psycopg2.extras import execute_values
 
     conn = eng.raw_connection()
-    cur = conn.cursor()
-    # execute_values(fetch=True) returns the RETURNING rows as its RETURN
-    # VALUE — they are NOT left on the cursor for a later fetchall(). Reading
-    # the cursor (the old code) always yielded 0, so every Scrapy-path run
-    # reported rows_new=0 while data landed (found live by expand-crawl-coverage
-    # wave 2: 53k observations written, counter stuck at 0).
-    inserted = len(execute_values(cur, """
-        INSERT INTO semantic_observations
-            (concept_id, entity_type, entity_id, date, granularity, value, unit, source_used, fetched_at)
-        VALUES %s
-        ON CONFLICT (concept_id, entity_type, entity_id, date, granularity, source_used) DO NOTHING
-        RETURNING 1
-    """, data, fetch=True))
-    conn.commit()
-    cur.close()
-    conn.close()
+    try:
+        cur = conn.cursor()
+        try:
+            # execute_values(fetch=True) returns the RETURNING rows as its RETURN
+            # VALUE — they are NOT left on the cursor for a later fetchall().
+            # Reading the cursor (the old code) always yielded 0, so every
+            # Scrapy-path run reported rows_new=0 while data landed (found live
+            # by expand-crawl-coverage wave 2: 53k observations written, counter
+            # stuck at 0).
+            inserted = len(execute_values(cur, """
+                INSERT INTO semantic_observations
+                    (concept_id, entity_type, entity_id, date, granularity, value, unit, source_used, fetched_at)
+                VALUES %s
+                ON CONFLICT (concept_id, entity_type, entity_id, date, granularity, source_used) DO NOTHING
+                RETURNING 1
+            """, data, fetch=True))
+            conn.commit()
+        except BaseException:
+            conn.rollback()
+            raise
+        finally:
+            cur.close()
+    finally:
+        # Always release the connection: an exception used to leak it (and the
+        # cursor) until the pool was exhausted.
+        conn.close()
     return (len(data), inserted)
 
 

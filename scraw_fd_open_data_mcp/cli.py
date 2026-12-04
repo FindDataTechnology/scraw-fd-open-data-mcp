@@ -44,6 +44,12 @@ def main() -> None:
         process = CrawlerProcess(settings)
         process.crawl("concept_crawl", plan=plan)
         process.start()
+        # A run that lost a write or failed every cell must fail the Job, so the
+        # ledger row closes as `failed` instead of a clean zero-yield success.
+        from scraw_fd_open_data_mcp.run_ledger import failed
+
+        if failed():
+            raise SystemExit(1)
 
     @cli.command("smoke")
     def smoke():

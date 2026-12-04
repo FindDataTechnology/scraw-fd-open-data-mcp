@@ -256,10 +256,13 @@ class FetchHandler:
                 s.close()
 
         # This cell is really being worked (not abandoned): count it, and keep
-        # the endpoints it is about to walk for the run summary.
-        cell_budget.note_attempt(pair, [rs.get("source") for rs in chain])
+        # the endpoints it is about to walk for the run summary. The cell key
+        # dedupes Scrapy retries of the same cell (same pair + date).
+        cell = date if date is not None else "__series__"
+        cell_budget.note_attempt(pair, [rs.get("source") for rs in chain], cell)
 
         last_err = None
+        any_empty = False  # a candidate answered but had no value
         for rs in chain:
             spider.upstream_attempts = getattr(spider, "upstream_attempts", 0) + 1
             source, command, column = rs["source"], rs["command"], rs.get("column_name") or m["column"]
@@ -291,7 +294,7 @@ class FetchHandler:
             if snapshot_mode:
                 frame = _extract_snapshot(adapter, result, column, date)
                 if frame:
-                    cell_budget.note_success(pair)
+                    cell_budget.note_success(pair, cell)
                     resp = TextResponse(
                         request.url, status=200,
                         body=json.dumps(frame, ensure_ascii=False, default=str).encode(),
@@ -303,11 +306,12 @@ class FetchHandler:
                     # adapter cannot serve snapshots - try next source
                     last_err = f"{source}/{command} has no snapshot extraction"
                     continue
+                any_empty = True  # empty frame from this source
                 continue  # empty frame from this source - try the next source
             if series_mode:
                 series = _extract_series(adapter, result, column, start, end)
                 if series:
-                    cell_budget.note_success(pair)
+                    cell_budget.note_success(pair, cell)
                     resp = TextResponse(
                         request.url, status=200,
                         body=json.dumps(series, ensure_ascii=False, default=str).encode(),
@@ -319,26 +323,30 @@ class FetchHandler:
                     # adapter cannot serve series (no extract_series) - try next source
                     last_err = f"{source}/{command} has no extract_series"
                     continue
+                any_empty = True  # empty frame from this source
                 continue  # empty frame from this source - try the next source
             value = _extract(adapter, result, column, date, source, command, identifier=identifier)
             if value is None:
                 # no data for this date from this source - try the next source
+                any_empty = True
                 continue
-            cell_budget.note_success(pair)
+            cell_budget.note_success(pair, cell)
             resp = TextResponse(request.url, status=200, body=str(value).encode(), request=request)
             resp.headers[b"x-fd-source"] = source.encode()
             return resp
 
-        # all sources either had no value or failed. This cell counts against
-        # the pair's per-run budget: after `SCRAW_CELL_FAILURE_BUDGET`
-        # consecutive such cells the pair is abandoned for the rest of the run.
-        if cell_budget.note_exhausted(pair):
+        # all sources either had no value or failed. Only "every candidate
+        # raised/ was unavailable" counts against the pair's per-run budget;
+        # an all-empty result is legitimate no-data (e.g. a pre-listing date)
+        # and must NOT abandon the pair's later dates.
+        failed = last_err is not None and not any_empty
+        if cell_budget.note_exhausted(pair, cell, failed=failed):
             spider.logger.info(
                 "cell-failure budget reached for concept=%s entity=%s/%s — "
                 "abandoning its remaining cells this run (endpoints tried: %s)",
                 pair[0], pair[1], pair[2],
                 ",".join(sorted({str(rs.get("source")) for rs in chain})),
             )
-        if last_err:
+        if failed:
             return TextResponse(request.url, status=503, body=b"", request=request)
         return TextResponse(request.url, status=204, body=b"", request=request)

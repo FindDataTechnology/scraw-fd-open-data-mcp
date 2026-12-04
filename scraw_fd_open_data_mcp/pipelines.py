@@ -96,10 +96,21 @@ class ObservationUpsertPipeline:
         if not self._buffer:
             return
         from scraw_fd_open_data_mcp.db import report_yield, write_observations
+        from scraw_fd_open_data_mcp.run_ledger import mark_failed
 
-        # swap the buffer first so the writer holds a stable list (no aliasing)
-        batch, self._buffer = self._buffer, []
-        attempted, inserted = write_observations(batch)
+        # Write BEFORE clearing: if the DB write raises, the batch must stay in
+        # the buffer (and the next flush / close retries it) instead of being
+        # swapped out and lost forever. The pipeline runs on the reactor thread,
+        # so nothing appends while the writer holds `batch`.
+        batch = list(self._buffer)
+        try:
+            attempted, inserted = write_observations(batch)
+        except BaseException:
+            # A lost batch is a lost run: exit non-zero so the Job fails rather
+            # than reporting a clean, quietly short run.
+            mark_failed()
+            raise
+        del self._buffer[:len(batch)]
         self._attempted += attempted
         self._new += inserted
         # 记下这批写过哪些 (源, 概念)——收尾在 close_spider 一次做完。
